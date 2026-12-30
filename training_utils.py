@@ -151,66 +151,61 @@ def val_one_epoch(model: torch.nn.Module, data_loader: Iterable, optimizer: torc
         for name in names:
             if name == "cpn_candidate_likelihood":
                 if args.cpn:
-                    cpn_t2v = t2v_dict["candidate_likelihood"] - args.alpha[0] * t2v_dict["candidate_prior"] if args.resume != "" or not args.eval else np.zeros((len(t2v_ids), len(v2t_ids)))
+                    cpn_t2v = t2v_dict["candidate_likelihood"] - args.alpha[0] * t2v_dict["candidate_prior"] if args.resume != "" or not args.eval else None
                     cpn_v2t = v2t_dict["candidate_likelihood"] - args.alpha[1] * v2t_dict["candidate_prior"]
                     results[name] = get_recall(cpn_t2v, cpn_v2t, t2v_ids, v2t_ids)
                 else:
-                    cpn_t2v = t2v_dict["candidate_likelihood"] if args.resume != "" or not args.eval else np.zeros((len(t2v_ids), len(v2t_ids)))
+                    cpn_t2v = t2v_dict["candidate_likelihood"] if args.resume != "" or not args.eval else None
                     cpn_v2t = v2t_dict["candidate_likelihood"]
             elif name == "blim":
-                blim_t2v = args.c[0] * t2v_dict["query_likelihood"] + (1 - args.c[0]) * cpn_t2v
+                # A missing candidate stage contributes the same additive zero as before,
+                # but it is not itself a score matrix that can be ranked.
+                candidate_component = cpn_t2v if cpn_t2v is not None else np.zeros((len(t2v_ids), len(v2t_ids)))
+                blim_t2v = args.c[0] * t2v_dict["query_likelihood"] + (1 - args.c[0]) * candidate_component
                 blim_v2t = args.c[1] * v2t_dict["query_likelihood"] + (1 - args.c[1]) * cpn_v2t if args.resume != "" or not args.eval else cpn_v2t
                 blim_t2v = args.c[2] * blim_t2v + (1 - args.c[2]) * t2v_dict["internvideo2"]
                 blim_v2t = args.c[3] * blim_v2t + (1 - args.c[3]) * v2t_dict["internvideo2"]
                 results[name] = get_recall(blim_t2v, blim_v2t, t2v_ids, v2t_ids)
             else:
-                results[name] = get_recall(t2v_dict.get(name, np.zeros((len(t2v_ids), len(v2t_ids)))), v2t_dict.get(name, np.zeros((len(v2t_ids), len(t2v_ids)))), t2v_ids, v2t_ids)
+                results[name] = get_recall(t2v_dict.get(name), v2t_dict.get(name), t2v_ids, v2t_ids)
 
         return results
     
     
+def _direction_recall(scores, ids):
+    # None denotes an uncomputed score matrix, not an all-zero matrix.
+    if scores is None:
+        return 0., 0., 0.
+    scores = np.asarray(scores)
+    if scores.ndim != 2 or not all(scores.shape) or scores.shape[0] != len(ids):
+        raise ValueError("Expected a nonempty 2-D score matrix with one row per query")
+    if not np.issubdtype(scores.dtype, np.number) or np.iscomplexobj(scores) or not np.isfinite(scores).all():
+        raise ValueError("Retrieval scores must be finite real numbers")
+
+    ranks = np.full(scores.shape[0], scores.shape[1], dtype=np.intp)
+    for index, score in enumerate(scores):
+        # Descending scores, with higher candidate indices first for ties.
+        # Stable ascending sort + reversal makes the old ordering direction explicit.
+        inds = np.argsort(score, kind="stable")[::-1]
+        gt = ids[index]
+        if isinstance(gt, (int, np.integer)):
+            gt = [gt]
+        gt = np.asarray(list(gt))
+        if not gt.size:
+            # No relevant candidate: this query misses at every cutoff.
+            ranks[index] = np.iinfo(ranks.dtype).max
+            continue
+        if not np.issubdtype(gt.dtype, np.integer) or np.any(gt < 0) or np.any(gt >= scores.shape[1]):
+            raise ValueError("Ground-truth candidate indices must be valid integers")
+        ranks[index] = np.flatnonzero(np.isin(inds, gt))[0]
+    return tuple(100.0 * np.count_nonzero(ranks < k) / len(ranks) for k in (1, 5, 10))
+
+
 @torch.no_grad()
 def get_recall(t2v, v2t, t2v_ids, v2t_ids):
-    if np.count_nonzero(v2t == 0) != 0:
-        v2t_r1, v2t_r5, v2t_r10 = 0., 0., 0.
-    else:
-    
-        ranks = np.zeros(v2t.shape[0])
-        for index, score in enumerate(v2t):
-            inds = np.argsort(score)[::-1]
-            gt_txt_ids = v2t_ids[index]
-            if isinstance(gt_txt_ids, int):
-                ranks[index] = np.where(inds == gt_txt_ids)[0][0]
-            else:
-                rank = 1e20
-                for i in gt_txt_ids:
-                    tmp = np.where(inds == i)[0][0]
-                    if tmp < rank:
-                        rank = tmp
-                ranks[index] = rank
-        v2t_r1 = 100.0 * len(np.where(ranks < 1)[0]) / len(ranks)
-        v2t_r5 = 100.0 * len(np.where(ranks < 5)[0]) / len(ranks)
-        v2t_r10 = 100.0 * len(np.where(ranks < 10)[0]) / len(ranks)
-
-    if np.count_nonzero(t2v == 0) != 0:
-        t2v_r1, t2v_r5, t2v_r10 = 0., 0., 0.
-    else:
-        ranks = np.zeros(t2v.shape[0])
-        for index, score in enumerate(t2v):
-            inds = np.argsort(score)[::-1]
-            gt_video_ids = t2v_ids[index]
-            if isinstance(gt_video_ids, int):
-                ranks[index] = np.where(inds == gt_video_ids)[0][0]
-            else:
-                rank = 1e20
-                for i in gt_video_ids:
-                    tmp = np.where(inds == i)[0][0]
-                    if tmp < rank:
-                        rank = tmp
-                ranks[index] = rank
-        t2v_r1 = 100.0 * len(np.where(ranks < 1)[0]) / len(ranks)
-        t2v_r5 = 100.0 * len(np.where(ranks < 5)[0]) / len(ranks)
-        t2v_r10 = 100.0 * len(np.where(ranks < 10)[0]) / len(ranks)
+    """Rank computed scores, including zeros; use None for absent stages."""
+    v2t_r1, v2t_r5, v2t_r10 = _direction_recall(v2t, v2t_ids)
+    t2v_r1, t2v_r5, t2v_r10 = _direction_recall(t2v, t2v_ids)
 
     v2t_mean = (v2t_r1 + v2t_r5 + v2t_r10) / 3
     t2v_mean = (t2v_r1 + t2v_r5 + t2v_r10) / 3
